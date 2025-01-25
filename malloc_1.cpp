@@ -9,7 +9,7 @@ void* smalloc(size_t size) {
 	
     void* allocated_memory = sbrk(size);
     
-	// Check if sbrk failed
+    // Check if sbrk failed
     if (allocated_memory == (void*)(-1)) {
         return NULL;
     }
