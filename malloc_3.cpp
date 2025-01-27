@@ -3,8 +3,8 @@
 #include <cstdint>
 #include <sys/mman.h>
 
-#define BUDDY_HIGHEST_ORDER 10
 #define BUDDY_BASE_SIZE 128
+#define BUDDY_HIGHEST_ORDER 10
 #define BUDDY_MAX_ALLOCATION 100000000
 #define BUDDY_REGION_SIZE (32 * BUDDY_FULL_BLOCK)
 #define BUDDY_FULL_BLOCK (BUDDY_BASE_SIZE << BUDDY_HIGHEST_ORDER)
@@ -15,7 +15,7 @@ struct MallocMetadata {
     bool   is_free;
     MallocMetadata* next;
     MallocMetadata* prev;
-    static MallocMetadata* freeLists[BUDDY_HIGHEST_ORDER + 2];  // Array of free lists
+    static MallocMetadata* freeLists[BUDDY_HIGHEST_ORDER + 1];  // Array of free lists of order 0...max_order
 
     static void _init(MallocMetadata* meta, size_t size) {
         meta->block_size = size;
@@ -26,99 +26,21 @@ struct MallocMetadata {
     }
 };
 
-MallocMetadata* MallocMetadata::freeLists[BUDDY_HIGHEST_ORDER + 2] = {nullptr};
+MallocMetadata* MallocMetadata::freeLists[BUDDY_HIGHEST_ORDER + 1] = {nullptr};
 
 class MemoryManager {
 private:
-    MallocMetadata* buddyOfSize(MallocMetadata* block, size_t chunkSz) {
-        uintptr_t buddyAddr = (uintptr_t)block ^ (uintptr_t)chunkSz;
-        return reinterpret_cast<MallocMetadata*>(buddyAddr);
-    }
+    size_t calcLevel(size_t size) {
+        size_t total_size = size + sizeof(MallocMetadata);
+        if (total_size <= BUDDY_BASE_SIZE) return 0;
 
-    MallocMetadata* calcBuddy(MallocMetadata* blk) {
-        return buddyOfSize(blk, blk->block_size);
-    }
-
-    size_t calcLevel(size_t needBytes) {
-        if (needBytes <= BUDDY_BASE_SIZE) return 0;
-        if (needBytes > BUDDY_FULL_BLOCK) return BUDDY_HIGHEST_ORDER + 1;
-        size_t blockSz = BUDDY_BASE_SIZE;
+        // Find the highest set bit position
         size_t order = 0;
-        while (blockSz < needBytes && order <= BUDDY_HIGHEST_ORDER) {
-            blockSz <<= 1;
-            order++;
-        }
-        return order;
-    }
+        total_size--;
+        while (total_size >>= 1) order++;
 
-    void insertBlock(MallocMetadata* blk) {
-        size_t ord = calcLevel(blk->block_size);
-        if (ord > BUDDY_HIGHEST_ORDER + 1) return;
-
-        MallocMetadata*& head = MallocMetadata::freeLists[ord];
-        if (!head) {
-            head = blk;
-            blk->next = blk->prev = nullptr;
-            return;
-        }
-
-        if (blk < head) {
-            blk->next = head;
-            blk->prev = nullptr;
-            head->prev = blk;
-            head = blk;
-            return;
-        }
-
-        MallocMetadata* scan = head;
-        while (scan->next && scan->next < blk) {
-            scan = scan->next;
-        }
-        blk->next = scan->next;
-        blk->prev = scan;
-        scan->next = blk;
-        if (blk->next) {
-            blk->next->prev = blk;
-        }
-    }
-
-    void removeBlock(MallocMetadata* blk) {
-        size_t ord = calcLevel(blk->block_size);
-        if (ord > BUDDY_HIGHEST_ORDER + 1) return;
-
-        MallocMetadata*& head = MallocMetadata::freeLists[ord];
-        MallocMetadata* p = blk->prev;
-        MallocMetadata* n = blk->next;
-
-        if (!p) {
-            head = n;
-            if (n) n->prev = nullptr;
-        } else {
-            p->next = n;
-            if (n) n->prev = p;
-        }
-
-        blk->next = blk->prev = nullptr;
-    }
-
-    void addStats(MallocMetadata* meta) {
-        if (meta->is_free) {
-            num_free_blocks++;
-            num_free_bytes += meta->usedBytes;
-        }
-        num_allocated_blocks++;
-        num_allocated_bytes += meta->usedBytes;
-        num_meta_data_bytes += sizeof(MallocMetadata);
-    }
-
-    void removeStats(MallocMetadata* meta) {
-        if (meta->is_free) {
-            num_free_blocks--;
-            num_free_bytes -= meta->usedBytes;
-        }
-        num_allocated_blocks--;
-        num_allocated_bytes -= meta->usedBytes;
-        num_meta_data_bytes -= sizeof(MallocMetadata);
+        // Adjust to our order system (starting from 128 bytes)
+        return order - 7 > BUDDY_HIGHEST_ORDER ? BUDDY_HIGHEST_ORDER : order - 7;
     }
 
 public:
@@ -132,29 +54,85 @@ public:
     MemoryManager()
             : num_free_blocks(0), num_free_bytes(0), num_allocated_blocks(0), num_allocated_bytes(0),
               num_meta_data_bytes(0), size_meta_data(sizeof(MallocMetadata)) {
-        //TODO: chnage
-        for (int i = 0; i <= BUDDY_HIGHEST_ORDER + 1; i++) {
+        _init_lis();
+    }
+
+    void _init_lis() {
+        for (int i = 0; i <= BUDDY_HIGHEST_ORDER; i++) {
             MallocMetadata::freeLists[i] = nullptr;
         }
     }
 
-    void _initialize() {
-        void* currBreak = sbrk(0);
-        size_t offset = (uintptr_t)currBreak % BUDDY_REGION_SIZE;
-        if (offset != 0) {
-            size_t adjust = BUDDY_REGION_SIZE - offset;
-            sbrk(adjust);
+    void _insertBlock(MallocMetadata* block) {
+        size_t order = calcLevel(block->block_size);
+        if (order > BUDDY_HIGHEST_ORDER + 1) return;
+
+        MallocMetadata*& head = MallocMetadata::freeLists[order];
+        MallocMetadata* prev = nullptr;
+        MallocMetadata* curr = head;
+
+        // Find the correct position to insert the block
+        while (curr && curr < block) {
+            prev = curr;
+            curr = curr->next;
         }
 
-        void* region = sbrk(BUDDY_REGION_SIZE);
-        char* walker = static_cast<char*>(region);
-
-        for (int i = 0; i < 32; i++) {
-            MallocMetadata* meta = reinterpret_cast<MallocMetadata*>(walker);
-            MallocMetadata::_init(meta, BUDDY_FULL_BLOCK);
-            trackAdd(meta);
-            walker += BUDDY_FULL_BLOCK;
+        // Insert the block
+        block->next = curr;
+        block->prev = prev;
+        if (prev) {
+            prev->next = block;
+        } else {
+            head = block;
         }
+        if (curr) {
+            curr->prev = block;
+        }
+    }
+
+    void _removeBlock(MallocMetadata* block) {
+        size_t ord = calcLevel(block->block_size);
+        if (ord > BUDDY_HIGHEST_ORDER + 1) return;
+
+        MallocMetadata*& head = MallocMetadata::freeLists[ord];
+        if (block->prev) {
+            block->prev->next = block->next;
+        } else {
+            head = block->next;
+        }
+        if (block->next) {
+            block->next->prev = block->prev;
+        }
+
+        block->next = block->prev = nullptr;
+    }
+
+    void _trackAdd(MallocMetadata* meta) {
+        if (!meta) return;
+        if (meta->is_free) {
+            _insertBlock(meta);
+        }
+        if (meta->is_free) {
+            num_free_blocks++;
+            num_free_bytes += meta->usedBytes;
+        }
+        num_allocated_blocks++;
+        num_allocated_bytes += meta->usedBytes;
+        num_meta_data_bytes += sizeof(MallocMetadata);
+    }
+
+    void _trackDel(MallocMetadata* meta) {
+        if (!meta) return;
+        if (meta->is_free) {
+            _removeBlock(meta);
+        }
+        if (meta->is_free) {
+            num_free_blocks--;
+            num_free_bytes -= meta->usedBytes;
+        }
+        num_allocated_blocks--;
+        num_allocated_bytes -= meta->usedBytes;
+        num_meta_data_bytes -= sizeof(MallocMetadata);
     }
 
     MallocMetadata* buddyFindBlock(size_t needBytes) {
@@ -164,60 +142,22 @@ public:
         }
 
         MallocMetadata* found = nullptr;
-        size_t biggerOrd = wantOrd;
-        while (biggerOrd <= BUDDY_HIGHEST_ORDER) {
+        for (size_t biggerOrd = wantOrd; biggerOrd <= BUDDY_HIGHEST_ORDER; biggerOrd++) {
             found = MallocMetadata::freeLists[biggerOrd];
             if (found) {
-                break;
+                while (biggerOrd > wantOrd) {
+                    found = buddySplit(found);
+                    biggerOrd--;
+                }
+                return found;
             }
-            biggerOrd++;
         }
-
-        if (!found) {
-            return nullptr;
-        }
-
-        while (biggerOrd > wantOrd) {
-            found = buddySplit(found);
-            biggerOrd--;
-        }
-        return found;
-    }
-
-    void trackAdd(MallocMetadata* meta) {
-        if (!meta) return;
-        if (meta->is_free) {
-            insertBlock(meta);
-        }
-        addStats(meta);
-    }
-
-    void trackDel(MallocMetadata* meta) {
-        if (!meta) return;
-        if (meta->is_free) {
-            removeBlock(meta);
-        }
-        removeStats(meta);
-    }
-
-    void markUsed(MallocMetadata* meta) {
-        meta->is_free = false;
-        removeBlock(meta);
-        num_free_blocks--;
-        num_free_bytes -= meta->usedBytes;
-    }
-
-    void markFreed(MallocMetadata* meta) {
-        meta->is_free = true;
-        insertBlock(meta);
-        num_free_blocks++;
-        num_free_bytes += meta->usedBytes;
+        return nullptr;
     }
 
     MallocMetadata* buddySplit(MallocMetadata* bigBlock) {
         if (!bigBlock) return nullptr;
 
-        bool wasFree = bigBlock->is_free;
         size_t sz = bigBlock->block_size;
         size_t half = sz >> 1;
         size_t lvl = calcLevel(sz);
@@ -226,20 +166,37 @@ public:
             return bigBlock;
         }
 
-        trackDel(bigBlock);
+        _trackDel(bigBlock);
         MallocMetadata::_init(bigBlock, half);
 
-        MallocMetadata* second = calcBuddy(bigBlock);
+        uintptr_t buddyAddr = (uintptr_t)bigBlock ^ (uintptr_t)half;
+        MallocMetadata* second = reinterpret_cast<MallocMetadata*>(buddyAddr);
         MallocMetadata::_init(second, half);
 
-        if (!wasFree) {
-            bigBlock->is_free = false;
-        }
-
-        trackAdd(bigBlock);
-        trackAdd(second);
+        _trackAdd(bigBlock);
+        _trackAdd(second);
 
         return bigBlock;
+    }
+
+    size_t checkGrow(MallocMetadata* block) {
+        if (!block) return 0;
+
+        size_t curSize = block->block_size;
+        while (true) {
+            size_t lvl = calcLevel(curSize);
+            if (lvl >= BUDDY_HIGHEST_ORDER) {
+                return curSize;
+            }
+
+            uintptr_t buddyAddr = (uintptr_t)block ^ curSize;
+            MallocMetadata* bud = reinterpret_cast<MallocMetadata*>(buddyAddr);
+            if (!bud || !bud->is_free || bud->block_size != curSize) {
+                return curSize;
+            }
+
+            curSize <<= 1;
+        }
     }
 
     MallocMetadata* buddyMerge(MallocMetadata* block) {
@@ -253,13 +210,14 @@ public:
             return nullptr;
         }
 
-        MallocMetadata* bud = calcBuddy(block);
+        uintptr_t buddyAddr = (uintptr_t)block ^ (uintptr_t)sz;
+        MallocMetadata* bud = reinterpret_cast<MallocMetadata*>(buddyAddr);
         if (!bud || !bud->is_free || (bud->block_size != sz)) {
             return nullptr;
         }
 
-        trackDel(block);
-        trackDel(bud);
+        _trackDel(block);
+        _trackDel(bud);
 
         MallocMetadata* merged = (bud > block) ? block : bud;
         size_t doubleSz = sz << 1;
@@ -269,27 +227,8 @@ public:
             merged->is_free = false;
         }
 
-        trackAdd(merged);
+        _trackAdd(merged);
         return merged;
-    }
-
-    size_t checkGrow(MallocMetadata* block) {
-        if (!block) return 0;
-
-        size_t curSize = block->block_size;
-        while (true) {
-            size_t lvl = calcLevel(curSize);
-            if (lvl >= BUDDY_HIGHEST_ORDER) {
-                return curSize;
-            }
-
-            MallocMetadata* bud = buddyOfSize(block, curSize);
-            if (!bud || !bud->is_free || bud->block_size != curSize) {
-                return curSize;
-            }
-
-            curSize <<= 1;
-        }
     }
 };
 
@@ -299,9 +238,25 @@ static MemoryManager buddy;
 void* smalloc(size_t size) {
     static bool firstAlloc = true;
     if (firstAlloc) {
-        buddy._initialize();
         firstAlloc = false;
+
+        void* currBreak = sbrk(0);
+        size_t offset = (uintptr_t)currBreak % BUDDY_REGION_SIZE;
+        if (offset != 0) {
+            sbrk(BUDDY_REGION_SIZE - offset);
+        }
+
+        void* region = sbrk(BUDDY_REGION_SIZE);
+        char* walker = static_cast<char*>(region);
+
+        for (int i = 0; i < 32; i++) {
+            MallocMetadata* meta = reinterpret_cast<MallocMetadata*>(walker);
+            MallocMetadata::_init(meta, BUDDY_FULL_BLOCK);
+            buddy._trackAdd(meta);
+            walker += BUDDY_FULL_BLOCK;
+        }
     }
+
     if (size == 0 || size > BUDDY_MAX_ALLOCATION) {
         return nullptr;
     }
@@ -316,7 +271,7 @@ void* smalloc(size_t size) {
         MallocMetadata* meta = reinterpret_cast<MallocMetadata*>(raw);
         MallocMetadata::_init(meta, blockNeed);
         meta->is_free = false;
-        buddy.trackAdd(meta);
+        buddy._trackAdd(meta);
         return static_cast<char*>(raw) + sizeof(MallocMetadata);
     }
 
@@ -324,7 +279,10 @@ void* smalloc(size_t size) {
     if (!found) {
         return nullptr;
     }
-    buddy.markUsed(found);
+    found->is_free = false;
+    buddy._removeBlock(found);
+    buddy.num_free_blocks--;
+    buddy.num_free_bytes -= found->usedBytes;
     return reinterpret_cast<char*>(found) + sizeof(MallocMetadata);
 }
 
@@ -348,12 +306,15 @@ void sfree(void* ptr) {
     }
 
     if (meta->block_size > BUDDY_FULL_BLOCK) {
-        buddy.trackDel(meta);
+        buddy._trackDel(meta);
         munmap(meta, meta->block_size);
         return;
     }
 
-    buddy.markFreed(meta);
+    meta->is_free = true;
+    buddy._insertBlock(meta);
+    buddy.num_free_blocks++;
+    buddy.num_free_bytes += meta->usedBytes;
     while (true) {
         MallocMetadata* merged = buddy.buddyMerge(meta);
         if (!merged) {
