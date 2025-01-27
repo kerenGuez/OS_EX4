@@ -12,10 +12,9 @@
 struct MallocMetadata {
     size_t usedBytes;
     size_t block_size;
-    bool   is_free;
+    bool is_free;
     MallocMetadata* next;
     MallocMetadata* prev;
-    static MallocMetadata* freeLists[BUDDY_HIGHEST_ORDER + 1];  // Array of free lists of order 0...max_order
 
     static void _init(MallocMetadata* meta, size_t size) {
         meta->block_size = size;
@@ -26,10 +25,33 @@ struct MallocMetadata {
     }
 };
 
-MallocMetadata* MallocMetadata::freeLists[BUDDY_HIGHEST_ORDER + 1] = {nullptr};
+static MallocMetadata* freeLists[BUDDY_HIGHEST_ORDER + 1] = {nullptr};  // Array of free lists of order 0...max_order
 
 class MemoryManager {
 private:
+    MallocMetadata* mmap_list;
+
+    void _insertMmapBlock(MallocMetadata* block) {
+        // Simple insertion at the head of the list
+        block->next = mmap_list;
+        block->prev = nullptr;
+        if (mmap_list) {
+            mmap_list->prev = block;
+        }
+        mmap_list = block;
+    }
+
+    void _removeMmapBlock(MallocMetadata* block) {
+        if (block->prev) {
+            block->prev->next = block->next;
+        } else {
+            mmap_list = block->next;
+        }
+        if (block->next) {
+            block->next->prev = block->prev;
+        }
+    }
+
     size_t calcLevel(size_t size) {
         size_t total_size = size + sizeof(MallocMetadata);
         if (total_size <= BUDDY_BASE_SIZE) return 0;
@@ -52,14 +74,14 @@ public:
     size_t size_meta_data;
 
     MemoryManager()
-            : num_free_blocks(0), num_free_bytes(0), num_allocated_blocks(0), num_allocated_bytes(0),
+            : mmap_list(nullptr), num_free_blocks(0), num_free_bytes(0), num_allocated_blocks(0), num_allocated_bytes(0),
               num_meta_data_bytes(0), size_meta_data(sizeof(MallocMetadata)) {
         _init_lis();
     }
 
     void _init_lis() {
         for (int i = 0; i <= BUDDY_HIGHEST_ORDER; i++) {
-            MallocMetadata::freeLists[i] = nullptr;
+            freeLists[i] = nullptr;
         }
     }
 
@@ -67,7 +89,7 @@ public:
         size_t order = calcLevel(block->block_size);
         if (order > BUDDY_HIGHEST_ORDER + 1) return;
 
-        MallocMetadata*& head = MallocMetadata::freeLists[order];
+        MallocMetadata*& head = freeLists[order];
         MallocMetadata* prev = nullptr;
         MallocMetadata* curr = head;
 
@@ -94,7 +116,7 @@ public:
         size_t ord = calcLevel(block->block_size);
         if (ord > BUDDY_HIGHEST_ORDER + 1) return;
 
-        MallocMetadata*& head = MallocMetadata::freeLists[ord];
+        MallocMetadata*& head = freeLists[ord];
         if (block->prev) {
             block->prev->next = block->next;
         } else {
@@ -109,13 +131,17 @@ public:
 
     void _trackAdd(MallocMetadata* meta) {
         if (!meta) return;
-        if (meta->is_free) {
+
+        // Only add to free lists if it's not an mmap block
+        if (meta->is_free && meta->block_size <= BUDDY_FULL_BLOCK) {
             _insertBlock(meta);
-        }
-        if (meta->is_free) {
             num_free_blocks++;
             num_free_bytes += meta->usedBytes;
+        } else if (meta->block_size > BUDDY_FULL_BLOCK) {
+            // Add to mmap list if it's an mmap block
+            _insertMmapBlock(meta);
         }
+
         num_allocated_blocks++;
         num_allocated_bytes += meta->usedBytes;
         num_meta_data_bytes += sizeof(MallocMetadata);
@@ -123,19 +149,25 @@ public:
 
     void _trackDel(MallocMetadata* meta) {
         if (!meta) return;
-        if (meta->is_free) {
+
+        if (meta->is_free && meta->block_size <= BUDDY_FULL_BLOCK) {
             _removeBlock(meta);
-        }
-        if (meta->is_free) {
             num_free_blocks--;
             num_free_bytes -= meta->usedBytes;
+        } else if (meta->block_size > BUDDY_FULL_BLOCK) {
+            _removeMmapBlock(meta);
         }
+
         num_allocated_blocks--;
         num_allocated_bytes -= meta->usedBytes;
         num_meta_data_bytes -= sizeof(MallocMetadata);
     }
 
     MallocMetadata* buddyFindBlock(size_t needBytes) {
+        if (needBytes > BUDDY_FULL_BLOCK) {
+            return nullptr;
+        }
+
         size_t wantOrd = calcLevel(needBytes);
         if (wantOrd > BUDDY_HIGHEST_ORDER) {
             return nullptr;
@@ -143,7 +175,7 @@ public:
 
         MallocMetadata* found = nullptr;
         for (size_t biggerOrd = wantOrd; biggerOrd <= BUDDY_HIGHEST_ORDER; biggerOrd++) {
-            found = MallocMetadata::freeLists[biggerOrd];
+            found = freeLists[biggerOrd];
             if (found) {
                 while (biggerOrd > wantOrd) {
                     found = buddySplit(found);
@@ -247,6 +279,9 @@ void* smalloc(size_t size) {
         }
 
         void* region = sbrk(BUDDY_REGION_SIZE);
+        if (region == (void*)-1) {  // Add this check
+            return nullptr;
+        }
         char* walker = static_cast<char*>(region);
 
         for (int i = 0; i < 32; i++) {
@@ -271,7 +306,7 @@ void* smalloc(size_t size) {
         MallocMetadata* meta = reinterpret_cast<MallocMetadata*>(raw);
         MallocMetadata::_init(meta, blockNeed);
         meta->is_free = false;
-        buddy._trackAdd(meta);
+        buddy._trackAdd(meta);  // This will now add to mmap list
         return static_cast<char*>(raw) + sizeof(MallocMetadata);
     }
 
@@ -336,38 +371,58 @@ void* srealloc(void* oldp, size_t size) {
     size_t need = size + sizeof(MallocMetadata);
 
     if (oldMeta->block_size > BUDDY_FULL_BLOCK) {
+        if (need < BUDDY_FULL_BLOCK) {
+            return nullptr;
+        }
+        // If size matches exactly, reuse the block
         if (need == oldMeta->block_size) {
             return oldp;
         }
+        // For mmap blocks, we must allocate new space and never reuse previous blocks
         void* newOne = smalloc(size);
         if (newOne) {
-            std::memmove(newOne, oldp, oldMeta->usedBytes);
+            // Copy old data into new location
+            size_t minSize = (oldMeta->usedBytes < size) ? oldMeta->usedBytes : size;
+            std::memmove(newOne, oldp, minSize);
             sfree(oldp);
         }
         return newOne;
     }
 
+    // For regular (non-mmap) blocks:
+    // Current block is large enough
     if (need <= oldMeta->block_size) {
         return oldp;
     }
 
-    size_t canGrow = buddy.checkGrow(oldMeta);
-    if (canGrow >= need) {
+    // Try to merge with buddies to get enough space
+    size_t potentialSize = buddy.checkGrow(oldMeta);
+    if (potentialSize >= need) {
+        // We can get enough space by merging with buddies
         MallocMetadata* iter = oldMeta;
         while (iter && need > iter->block_size) {
             iter = buddy.buddyMerge(iter);
         }
+
         if (!iter) {
-        } else if (iter != oldMeta) {
+            return nullptr;
+        }
+
+        if (iter != oldMeta) {
+            // We merged with some buddies and location changed
             void* newAddr = (char*)iter + sizeof(MallocMetadata);
             std::memmove(newAddr, oldp, oldMeta->usedBytes);
             return newAddr;
         }
+
+        // We merged but stayed in place
         return oldp;
     }
 
+    // Need to allocate entirely new block
     void* fresh = smalloc(size);
     if (fresh) {
+        // Only copy and free if allocation succeeded
         std::memmove(fresh, oldp, oldMeta->usedBytes);
         sfree(oldp);
     }
