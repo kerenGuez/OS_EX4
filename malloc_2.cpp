@@ -101,7 +101,18 @@ public:
 
     // Allocate and initialize to zero
     void* calloc(size_t num, size_t size) {
-        // TODO: Implement calloc
+        size_t total_size = num * size;
+        if (total_size == 0 || total_size > MAX_ALLOCATION) {
+            return nullptr;
+        }
+
+        void* ptr = allocate(total_size);
+        if (!ptr) {
+            return nullptr;
+        }
+
+        std::memset(ptr, 0, total_size);
+        return ptr;
     }
 
     // Free a previously allocated block
@@ -122,7 +133,27 @@ public:
 
     // Reallocate memory block
     void* realloc(void* oldp, size_t size) {
-        // TODO: Implement realloc
+        if (size == 0 || size > MAX_ALLOCATION) {
+            return nullptr;
+        }
+
+        if (!oldp) {
+            return allocate(size);
+        }
+
+        MallocMetadata* metadata = (MallocMetadata*)((char*)oldp - sizeof(MallocMetadata));
+        if (size <= metadata->size) {
+            return oldp;
+        }
+
+        void* newp = allocate(size);
+        if (!newp) {
+            return nullptr;
+        }
+
+        std::memmove(newp, oldp, metadata->size);
+        free(oldp);
+        return newp;
     }
 
     // Statistics methods
